@@ -36,7 +36,7 @@ class AutonomousFlightController(Node):
         self.declare_parameter('max_horiz_decel', 1.40)
         self.declare_parameter('max_yaw_rate', 1.0)
         self.declare_parameter('cmd_vel_timeout_sec', 0.5)
-        self.declare_parameter('telemetry_timeout_sec', 1.5)
+        self.declare_parameter('telemetry_timeout_sec', 3.0)
         self.declare_parameter('land_on_goal', False)
 
         self.cruise_altitude_m = float(self.get_parameter('cruise_altitude_m').value)
@@ -98,6 +98,7 @@ class AutonomousFlightController(Node):
         self.cmd_vel = Twist()
         self.last_cmd_vel_wall: float = 0.0
         self.mission_active: bool = False
+        self.land_request: bool = False
 
         self.cmd_vel_sub = self.create_subscription(
             Twist,
@@ -109,6 +110,12 @@ class AutonomousFlightController(Node):
             Bool,
             '/navigation/mission_active',
             self.mission_active_callback,
+            10,
+        )
+        self.land_request_sub = self.create_subscription(
+            Bool,
+            '/navigation/land_request',
+            lambda m: setattr(self, 'land_request', bool(m.data)),
             10,
         )
 
@@ -140,10 +147,12 @@ class AutonomousFlightController(Node):
 
         self.takeoff_x_ned = 0.0
         self.takeoff_y_ned = 0.0
+        self.takeoff_z_ned = 0.0
         self.cruise_z_ned = -self.cruise_altitude_m
         self.hold_x_ned: Optional[float] = None
         self.filt_vx_flu: float = 0.0
         self.filt_vy_flu: float = 0.0
+        self.touchdown_since: Optional[float] = None
         self.hold_y_ned: Optional[float] = None
         self.hold_yaw_ned: float = 0.0
         self.target_yaw_ned: float = 0.0
@@ -309,6 +318,13 @@ class AutonomousFlightController(Node):
         self.last_control_wall = now
 
         if self.vehicle_status is None or (now - self.last_status_wall) > self.telemetry_timeout_sec:
+            if self.local_position is not None:
+                self._publish_position_setpoint(
+                    float(self.local_position.x),
+                    float(self.local_position.y),
+                    self.cruise_z_ned,
+                    float(self.local_position.heading),
+                )
             self._set_flight_state('INIT')
             return
 
@@ -340,7 +356,9 @@ class AutonomousFlightController(Node):
             self.hold_x_ned = None
             self.takeoff_x_ned = float(pos.x)
             self.takeoff_y_ned = float(pos.y)
+            self.takeoff_z_ned = float(pos.z)
             self.cruise_z_ned = float(pos.z) - self.cruise_altitude_m
+            self.touchdown_since = None
             self.hold_yaw_ned = float(pos.heading)
             self.target_yaw_ned = float(pos.heading)
 
@@ -350,6 +368,11 @@ class AutonomousFlightController(Node):
 
             if not status.pre_flight_checks_pass:
                 self._set_flight_state('PREFLIGHT_WAIT')
+                return
+
+            if self.land_request:
+                landed = self.land_detected is not None and bool(self.land_detected.landed)
+                self._set_flight_state('LANDED' if landed else 'LANDING')
                 return
 
             if not self.mission_active:
@@ -375,13 +398,25 @@ class AutonomousFlightController(Node):
 
         # Armed, verify Offboard mode
         if not (in_offboard and status.accepts_offboard_setpoints):
-            self._publish_position_setpoint(float(pos.x), float(pos.y), self.cruise_z_ned, float(pos.heading))
-            if self.mission_active and (now - self.last_mode_cmd_wall) >= 1.0:
+            if (self.land_request or self.land_on_goal) and not self.mission_active:
+                # Do not publish Offboard TrajectorySetpoint during AUTO_LAND so PX4 land_detector sees descent
+                self._set_flight_state('LANDING')
+                landed = self._is_touchdown_confirmed(now, pos, status)
+                if landed and (now - self.last_arm_cmd_wall) >= 1.0:
+                    self._send_vehicle_command(VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM, 0.0, 0.0)
+                    self.last_arm_cmd_wall = now
+                elif status.nav_state != VehicleStatus.NAVIGATION_STATE_AUTO_LAND and (now - self.last_land_cmd_wall) >= 2.0:
+                    self._send_vehicle_command(VehicleCommand.VEHICLE_CMD_NAV_LAND)
+                    self.last_land_cmd_wall = now
+            elif status.nav_state == VehicleStatus.NAVIGATION_STATE_AUTO_LAND:
+                self._set_flight_state('LANDING')
+            elif self.mission_active and (now - self.last_mode_cmd_wall) >= 1.0:
+                self._publish_position_setpoint(float(pos.x), float(pos.y), self.cruise_z_ned, float(pos.heading))
                 self._set_flight_state('ENGAGING_OFFBOARD')
                 self._send_vehicle_command(VehicleCommand.VEHICLE_CMD_DO_SET_MODE, 1.0, 6.0)
                 self.last_mode_cmd_wall = now
-            elif status.nav_state == VehicleStatus.NAVIGATION_STATE_AUTO_LAND:
-                self._set_flight_state('LANDING')
+            else:
+                self._publish_position_setpoint(float(pos.x), float(pos.y), self.cruise_z_ned, float(pos.heading))
             return
 
         # Takeoff phase until reaching cruise altitude
@@ -399,9 +434,13 @@ class AutonomousFlightController(Node):
             self.target_yaw_ned = float(pos.heading)
 
         if not self.mission_active:
-            if self.land_on_goal:
+            if self.land_on_goal or self.land_request:
                 self._set_flight_state('LANDING')
-                if (now - self.last_land_cmd_wall) >= 2.0:
+                landed = self._is_touchdown_confirmed(now, pos, status)
+                if landed and (now - self.last_arm_cmd_wall) >= 1.0:
+                    self._send_vehicle_command(VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM, 0.0, 0.0)
+                    self.last_arm_cmd_wall = now
+                elif (now - self.last_land_cmd_wall) >= 2.0:
                     self._send_vehicle_command(VehicleCommand.VEHICLE_CMD_NAV_LAND)
                     self.last_land_cmd_wall = now
                 return
@@ -500,6 +539,24 @@ class AutonomousFlightController(Node):
         self._publish_velocity_alt_setpoint(
             vx_ned, vy_ned, self.cruise_z_ned, self.target_yaw_ned, yawspeed_ned
         )
+
+    def _is_touchdown_confirmed(self, now: float, pos: VehicleLocalPosition, status: VehicleStatus) -> bool:
+        if self.land_detected is not None and self.land_detected.landed:
+            return True
+        if status.nav_state == VehicleStatus.NAVIGATION_STATE_AUTO_LAND:
+            near_ground = abs(float(pos.z) - self.takeoff_z_ned) <= 0.12 and abs(float(pos.vz)) < 0.08
+            still = (
+                self.land_detected is None
+                or (not self.land_detected.vertical_movement and not self.land_detected.horizontal_movement)
+            )
+            if near_ground and still:
+                if self.touchdown_since is None:
+                    self.touchdown_since = now
+                elif (now - self.touchdown_since) >= 2.0:
+                    return True
+                return False
+        self.touchdown_since = None
+        return False
 
     def monitor_status(self):
         if self.vehicle_status is None:

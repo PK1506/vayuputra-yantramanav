@@ -23,7 +23,7 @@ class ObstacleAvoidanceNode(Node):
         self.declare_parameter('lidar_offset_x', 0.12)
         self.declare_parameter('lidar_offset_y', 0.0)
         self.declare_parameter('corridor_half_width', 0.44)
-        self.declare_parameter('narrow_corridor_half_width', 0.34)
+        self.declare_parameter('narrow_corridor_half_width', 0.38)
         self.declare_parameter('safe_forward_dist', 1.15)
         self.declare_parameter('safe_release_dist', 1.45)
         self.declare_parameter('corridor_safe_forward_dist', 0.85)
@@ -32,8 +32,8 @@ class ObstacleAvoidanceNode(Node):
         self.declare_parameter('lookahead_dist', 2.5)
         self.declare_parameter('emergency_dist', 0.48)
         self.declare_parameter('corridor_emergency_dist', 0.44)
-        self.declare_parameter('max_avoid_speed', 0.40)
-        self.declare_parameter('max_corridor_speed', 0.32)
+        self.declare_parameter('max_avoid_speed', 0.28)
+        self.declare_parameter('max_corridor_speed', 0.28)
         self.declare_parameter('max_yaw_rate', 0.85)
         self.declare_parameter('yaw_gain', 1.4)
         self.declare_parameter('avoid_hold_sec', 0.50)
@@ -82,6 +82,7 @@ class ObstacleAvoidanceNode(Node):
         self.last_avoid_wz: float = 0.0
         self.last_loop_wall: float = time.monotonic()
         self.avoid_until_wall: float = 0.0
+        self.shield_until_wall: float = 0.0
 
         self.obstacle_sub = self.create_subscription(
             String,
@@ -168,7 +169,7 @@ class ObstacleAvoidanceNode(Node):
         along = self.pts_x * c + self.pts_y * s
         perp = np.abs(-self.pts_x * s + self.pts_y * c)
 
-        corridor_mask = (along > -0.25) & (perp < half_width)
+        corridor_mask = (along > 0.15) & (perp < half_width)
         if np.any(corridor_mask):
             clearance = float(np.min(along[corridor_mask]))
             clearance = max(0.0, min(self.lookahead_dist, clearance))
@@ -196,7 +197,7 @@ class ObstacleAvoidanceNode(Node):
         along = self.cos_cand[:, None] * self.pts_x[None, :] + self.sin_cand[:, None] * self.pts_y[None, :]
         perp = np.abs(-self.sin_cand[:, None] * self.pts_x[None, :] + self.cos_cand[:, None] * self.pts_y[None, :])
 
-        corridor_mask = (along > -0.25) & (perp < half_width)
+        corridor_mask = (along > 0.15) & (perp < half_width)
         masked_along = np.where(corridor_mask, along, self.lookahead_dist)
         clearances = np.clip(np.min(masked_along, axis=1), 0.0, self.lookahead_dist)
 
@@ -212,7 +213,13 @@ class ObstacleAvoidanceNode(Node):
 
         min_idx = int(np.argmin(self.pts_r))
         min_r = float(self.pts_r[min_idx])
-        if min_r >= em_dist:
+        now = time.monotonic()
+        if min_r >= em_dist and now >= self.shield_until_wall:
+            return cmd, min_r
+        if min_r < em_dist:
+            self.shield_until_wall = now + 0.35
+        elif min_r >= em_dist + 0.06:
+            self.shield_until_wall = 0.0
             return cmd, min_r
 
         # Unit vector pointing from base_link toward closest obstacle
@@ -250,13 +257,13 @@ class ObstacleAvoidanceNode(Node):
         in_corridor = left_min < 0.85 and right_min < 0.85
         vy = 0.0
         if in_corridor:
-            vy = max(-0.22, min(0.22, 0.70 * (left_min - right_min)))
+            vy = max(-0.22, min(0.22, 0.85 * (left_min - right_min)))
         else:
-            # One-sided corner/wall buffer: stay at least 0.52 m from side walls
-            if left_min < 0.52:
-                vy -= 0.75 * (0.52 - left_min)
-            if right_min < 0.52:
-                vy += 0.75 * (0.52 - right_min)
+            # One-sided corner/wall buffer: stay at least 0.54 m from side walls (rotor tip = 0.386 m)
+            if left_min < 0.54:
+                vy -= 0.90 * (0.54 - left_min)
+            if right_min < 0.54:
+                vy += 0.90 * (0.54 - right_min)
             vy = max(-0.22, min(0.22, vy))
         return vy, in_corridor
 
@@ -322,7 +329,7 @@ class ObstacleAvoidanceNode(Node):
 
         theta_des = math.atan2(des.linear.y, des.linear.x)
 
-        # Keep travel inside the 270-deg LiDAR FOV: rotate in place if target is behind
+        # Rotate in place if desired travel is >105 deg off nose so corners turn cleanly
         if abs(theta_des) > math.radians(105.0):
             out.angular.z = math.copysign(min(self.max_yaw_rate, max(0.5, abs(theta_des) * 0.9)), theta_des)
             out, _ = self._apply_emergency_shield(out, em_dist)
@@ -353,7 +360,7 @@ class ObstacleAvoidanceNode(Node):
             out, min_r = self._apply_emergency_shield(out, em_dist)
             self.cmd_vel_pub.publish(out)
             self.prev_avoid_theta = None
-            if min_r is not None and min_r < em_dist:
+            if min_r is not None and (min_r < em_dist or now < self.shield_until_wall):
                 self._publish_status('AVOIDING', f'AVOIDING | wall_shield={min_r:.2f}m')
             else:
                 self._publish_status('NAVIGATION_ALLOWED', 'NAVIGATION_ALLOWED')
@@ -402,13 +409,17 @@ class ObstacleAvoidanceNode(Node):
                 self.avoid_until_wall = now + self.avoid_hold_sec
             self.prev_avoid_theta = theta_best
 
-            # Yaw toward best gap so LiDAR stays facing travel direction
-            yaw_cmd = max(-self.max_yaw_rate, min(self.max_yaw_rate, self.yaw_gain * theta_best))
-            out.angular.z = yaw_cmd
-            self.last_avoid_wz = yaw_cmd
+            # Do not rotate unnecessarily for small <= 25 deg lateral obstacle adjustments (360-deg LiDAR)
+            if abs(theta_best) <= math.radians(25.0):
+                out.angular.z = float(des.angular.z)
+                self.last_avoid_wz = 0.0
+            else:
+                yaw_cmd = max(-self.max_yaw_rate, min(self.max_yaw_rate, self.yaw_gain * theta_best))
+                out.angular.z = yaw_cmd
+                self.last_avoid_wz = yaw_cmd
 
-            # Inside narrow corridors, turn in place until aligned within 28 deg; in open space allow 50 deg glide
-            turn_limit = math.radians(28.0) if in_corridor else math.radians(50.0)
+            # Always turn in place until aligned within 25 deg so drone never crabs into junction corners
+            turn_limit = math.radians(22.0) if in_corridor else math.radians(28.0)
             if abs(theta_best) > turn_limit:
                 out.linear.x = 0.0
                 out.linear.y = 0.0
@@ -436,8 +447,8 @@ class ObstacleAvoidanceNode(Node):
         right_mean = float(np.mean(self.pts_r[right_mask])) if np.any(right_mask) else 0.0
 
         turn_dir = 1.0 if left_mean >= right_mean else -1.0
-        out.angular.z = turn_dir * 0.75
-        out, _ = self._apply_emergency_shield(out, em_dist)
+        out.angular.z = turn_dir * 0.55
+        out, _ = self._apply_emergency_shield(out, min(em_dist, 0.41))
         self.cmd_vel_pub.publish(out)
         self._publish_status('HOLD_REQUESTED', 'HOLD_REQUESTED')
 

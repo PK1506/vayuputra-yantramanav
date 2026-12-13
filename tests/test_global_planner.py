@@ -74,3 +74,85 @@ def test_astar_navigates_narrow_1m_maze_corridor_and_unknown_space():
     min_y = min(p[1] for p in path)
     assert min_y < -1.35
     assert not planner.is_path_blocked(msg, path)
+
+
+def test_frontier_explorer_selects_reachable_frontier_and_strict_known_rtl():
+    from vayuputra_exploration.frontier_explorer import FrontierExplorer
+
+    res = 0.05
+    msg, arr = _make_grid(120, 120, res, -3.0, -3.0)
+    arr.fill(-1)
+    # Confirmed free corridor from (-2.0, -2.0) to (1.5, -1.0)
+    _fill_box(arr, res, -3.0, -3.0, -2.2, 1.5, -2.2, -1.0, 0)
+    # Walls around bottom/left, leaving right/top edge of corridor open to unknown (-1)
+    _fill_box(arr, res, -3.0, -3.0, -2.35, 1.5, -2.35, -2.2, 100)
+    _fill_box(arr, res, -3.0, -3.0, -2.35, -2.2, -2.2, -1.0, 100)
+    # Disconnected unknown pocket behind wall (unreachable)
+    _fill_box(arr, res, -3.0, -3.0, -2.0, 1.0, 0.5, 2.0, 0)
+    _fill_box(arr, res, -3.0, -3.0, -2.2, 1.2, 0.35, 0.5, 100)
+    msg.data = arr.flatten().tolist()
+
+    planner = AStarPlanner(robot_radius=0.28, soft_clearance_radius=0.65, downsample_factor=2)
+    explorer = FrontierExplorer(robot_radius=0.28, min_frontier_cells=4, downsample_factor=2)
+
+    fx, fsize, plen, total = explorer.select_best_frontier(msg, (-1.6, -1.6), 0.0, [], planner)
+    assert fx is not None and fsize >= 4 and total >= 1 and plen > 0.0
+    # Must select reachable frontier in the lower corridor (y < -0.8), not the unreachable upper pocket
+    assert fx[1] < -0.8
+
+    # Strict known-map RTL should succeed within confirmed free corridor and fail to unreachable pocket
+    assert planner.plan(msg, (1.0, -1.6), (-1.6, -1.6), allow_unknown=False) is not None
+    assert planner.plan(msg, (-1.6, -1.6), (0.0, 1.2), allow_unknown=False) is None
+
+
+def test_frontier_explorer_prefers_forward_corridor_branch_over_backtracking():
+    from vayuputra_exploration.frontier_explorer import FrontierExplorer
+
+    res = 0.05
+    msg, arr = _make_grid(160, 120, res, -4.0, -3.0, default=-1)
+    # Long east-west corridor from x=-3.5 to x=+3.5, y in [-0.55, +0.55]
+    _fill_box(arr, res, -4.0, -3.0, -3.5, 3.5, -0.55, 0.55, 0)
+    _fill_box(arr, res, -4.0, -3.0, -3.5, 3.5, -0.70, -0.55, 100)
+    _fill_box(arr, res, -4.0, -3.0, -3.5, 3.5, 0.55, 0.70, 100)
+    msg.data = arr.flatten().tolist()
+
+    planner = AStarPlanner(robot_radius=0.28, soft_clearance_radius=0.65, downsample_factor=2)
+    explorer = FrontierExplorer(robot_radius=0.28, min_frontier_cells=2, downsample_factor=2)
+
+    # Drone at x=0.0 facing east (yaw=0.0): forward frontier at x=+3.5 is slightly farther than x=-3.5 if offset,
+    # e.g. robot at x=-0.2 facing east (yaw=0.0) -> backward x=-3.5 is 3.3m, forward x=+3.5 is 3.7m.
+    # Branch continuity must pick forward east branch (+x) instead of backtracking!
+    fx, _, _, total = explorer.select_best_frontier(msg, (-0.2, 0.0), 0.0, [], planner)
+    assert fx is not None and total >= 2
+    assert fx[0] > 1.0
+
+
+def test_nbv_explorer_selects_high_info_gain_reachable_viewpoint_and_memory_prevents_revisit():
+    from vayuputra_exploration.nbv_explorer import ExplorationMemory, NBVExplorer
+
+    res = 0.05
+    msg, arr = _make_grid(160, 160, res, -4.0, -4.0, default=-1)
+    # Main east-west corridor: x in [-3.0, 3.0], y in [-0.55, 0.55]
+    _fill_box(arr, res, -4.0, -4.0, -3.0, 3.0, -0.55, 0.55, 0)
+    _fill_box(arr, res, -4.0, -4.0, -3.0, 3.0, -0.70, -0.55, 100)
+    _fill_box(arr, res, -4.0, -4.0, -3.0, 3.0, 0.55, 0.70, 100)
+    # Open a north side branch at x in [0.5, 1.6], y in [0.55, 2.5]
+    _fill_box(arr, res, -4.0, -4.0, 0.5, 1.6, 0.55, 2.5, 0)
+    _fill_box(arr, res, -4.0, -4.0, 0.35, 0.5, 0.55, 2.5, 100)
+    _fill_box(arr, res, -4.0, -4.0, 1.6, 1.75, 0.55, 2.5, 100)
+    # Disconnected unknown pocket behind wall (unreachable)
+    _fill_box(arr, res, -4.0, -4.0, -2.5, -1.5, 2.0, 3.0, 0)
+    msg.data = arr.flatten().tolist()
+
+    planner = AStarPlanner(robot_radius=0.28, soft_clearance_radius=0.65, downsample_factor=2)
+    nbv = NBVExplorer(robot_radius=0.28, min_frontier_cells=2, min_info_gain_cells=4, downsample_factor=2)
+    mem = ExplorationMemory(visit_radius_m=0.45, cell_size_m=0.50)
+
+    vp, ig, plen, total_vp = nbv.select_next_best_view(msg, (-1.0, 0.0), 0.0, mem, planner)
+    assert vp is not None and ig >= 4 and plen > 0.0 and total_vp >= 1
+    assert planner.plan(msg, (-1.0, 0.0), vp, allow_unknown=False) is not None
+
+    # Record visited viewpoint -> subsequent NBV must pick a different viewpoint
+    mem.record_visited_viewpoint(vp[0], vp[1])
+    vp2, _, _, _ = nbv.select_next_best_view(msg, (-1.0, 0.0), 0.0, mem, planner)
+    assert vp2 is not None and math.hypot(vp2[0] - vp[0], vp2[1] - vp[1]) > 0.40

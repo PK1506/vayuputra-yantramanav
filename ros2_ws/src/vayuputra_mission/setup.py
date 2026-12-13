@@ -26,6 +26,7 @@ setup(
     entry_points={
         'console_scripts': [
             'mission_manager_node = vayuputra_mission.mission_manager_node:main',
+            'autonomous_maze_mission = vayuputra_mission.autonomous_maze_mission:main',
         ],
     },
 )

@@ -99,6 +99,7 @@ class AStarPlanner:
         self,
         grid: np.ndarray,
         res: float,
+        allow_unknown: bool = True,
     ) -> Tuple[np.ndarray, np.ndarray]:
         occupied = grid >= self.occupied_threshold
         if np.any(occupied):
@@ -106,6 +107,8 @@ class AStarPlanner:
         else:
             dist_m = np.full(grid.shape, 1e6, dtype=np.float64)
         blocked = dist_m <= self.robot_radius
+        if not allow_unknown:
+            blocked = blocked | (grid < 0)
         return blocked, dist_m
 
     @staticmethod
@@ -259,13 +262,14 @@ class AStarPlanner:
         occupancy_msg,
         start_xy: Tuple[float, float],
         goal_xy: Tuple[float, float],
+        allow_unknown: bool = True,
     ) -> Optional[List[Tuple[float, float]]]:
         """Compute an obstacle-free path from start_xy to goal_xy in map frame."""
         if occupancy_msg is None:
             return None
 
         grid, ox, oy, res = self._build_grid(occupancy_msg, [start_xy, goal_xy])
-        blocked, dist_m = self._compute_clearance(grid, res)
+        blocked, dist_m = self._compute_clearance(grid, res, allow_unknown=allow_unknown)
         h, w = grid.shape
 
         self._last_origin_x = ox

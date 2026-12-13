@@ -54,13 +54,15 @@ class NavigationInterfaceNode(Node):
         for name, default_value in parameters.items():
             self.declare_parameter(name, default_value)
 
-        self.declare_parameter('robot_radius', 0.28)
+        self.declare_parameter('robot_radius', 0.32)
         self.declare_parameter('soft_clearance_radius', 0.65)
         self.declare_parameter('waypoint_tolerance', 0.18)
         self.declare_parameter('goal_tolerance', 0.35)
         self.declare_parameter('max_speed', 0.50)
-        self.declare_parameter('max_yaw_rate', 0.85)
-        self.declare_parameter('yaw_gain', 1.4)
+        self.declare_parameter('max_yaw_rate', 0.70)
+        self.declare_parameter('yaw_gain', 1.1)
+        self.declare_parameter('yaw_deadband_deg', 3.0)
+        self.declare_parameter('lookahead_dist_m', 0.60)
         self.declare_parameter('replan_interval_sec', 3.0)
 
         self.goal_topic = str(self.get_parameter('goal_topic').value)
@@ -72,6 +74,8 @@ class NavigationInterfaceNode(Node):
         self.max_speed = float(self.get_parameter('max_speed').value)
         self.max_yaw_rate = float(self.get_parameter('max_yaw_rate').value)
         self.yaw_gain = float(self.get_parameter('yaw_gain').value)
+        self.yaw_deadband_rad = math.radians(float(self.get_parameter('yaw_deadband_deg').value))
+        self.lookahead_dist_m = float(self.get_parameter('lookahead_dist_m').value)
         self.replan_interval_sec = float(self.get_parameter('replan_interval_sec').value)
 
         self.planner = AStarPlanner(
@@ -108,6 +112,10 @@ class NavigationInterfaceNode(Node):
         self.hold_since: Optional[float] = None
 
         self.goal_xy: Optional[Tuple[float, float]] = None
+        self.goal_seq: int = 0
+        self.goal_yaw: Optional[float] = None
+        self.align_goal_yaw: bool = False
+        self.strict_known_map: bool = False
         self.goal_frame = 'map'
         self.waypoints: List[Tuple[float, float]] = []
         self.wp_idx = 0
@@ -154,6 +162,20 @@ class NavigationInterfaceNode(Node):
             String,
             '/navigation/flight_state',
             self.flight_state_callback,
+            10,
+            callback_group=self.cb_group,
+        )
+        self.create_subscription(
+            Bool,
+            '/navigation/strict_known_map',
+            lambda m: setattr(self, 'strict_known_map', bool(m.data)),
+            10,
+            callback_group=self.cb_group,
+        )
+        self.create_subscription(
+            Bool,
+            '/navigation/align_goal_yaw',
+            lambda m: setattr(self, 'align_goal_yaw', bool(m.data)),
             10,
             callback_group=self.cb_group,
         )
@@ -212,13 +234,7 @@ class NavigationInterfaceNode(Node):
             yaw = _yaw_from_quaternion(tf_msg.transform.rotation)
             return x, y, yaw
         except Exception:
-            pass
-
-        if self.latest_odom is not None:
-            p = self.latest_odom.pose.pose.position
-            q = self.latest_odom.pose.pose.orientation
-            return float(p.x), float(p.y), _yaw_from_quaternion(q)
-        return None
+            return None
 
     def _accept_goal(self, pose_stamped: PoseStamped):
         gx = float(pose_stamped.pose.position.x)
@@ -232,7 +248,10 @@ class NavigationInterfaceNode(Node):
                 self.get_logger().warning('map->odom TF unavailable; treating odom goal directly in map')
 
         with self.lock:
+            self.goal_seq += 1
+            seq = self.goal_seq
             self.goal_xy = (gx, gy)
+            self.goal_yaw = _yaw_from_quaternion(pose_stamped.pose.orientation)
             self.goal_frame = 'map'
             self.waypoints = []
             self.wp_idx = 0
@@ -245,6 +264,7 @@ class NavigationInterfaceNode(Node):
             self.publish_mission_active()
 
         self.get_logger().info(f'Accepted navigation goal: ({gx:.2f}, {gy:.2f}) in map frame')
+        return seq
 
     def goal_callback(self, msg: PoseStamped):
         self._accept_goal(msg)
@@ -302,7 +322,9 @@ class NavigationInterfaceNode(Node):
 
     def _run_async_plan(self, map_msg: OccupancyGrid, start_xy: Tuple[float, float], goal_xy: Tuple[float, float]):
         try:
-            new_path = self.planner.plan(map_msg, start_xy, goal_xy)
+            new_path = self.planner.plan(
+                map_msg, start_xy, goal_xy, allow_unknown=not self.strict_known_map
+            )
         except Exception as exc:
             self.get_logger().error(f'Global planner error: {exc}')
             new_path = None
@@ -375,7 +397,18 @@ class NavigationInterfaceNode(Node):
                 return
 
             dist_goal = math.hypot(gx - rx, gy - ry)
-            if dist_goal <= self.goal_tolerance:
+            active_tol = min(self.goal_tolerance, 0.18) if self.align_goal_yaw else self.goal_tolerance
+            if dist_goal <= active_tol:
+                if self.align_goal_yaw and self.goal_yaw is not None:
+                    align_err = _wrap_angle(self.goal_yaw - ryaw)
+                    if abs(align_err) > 0.14:
+                        align_cmd = Twist()
+                        align_cmd.angular.z = max(
+                            -self.max_yaw_rate, min(self.max_yaw_rate, self.yaw_gain * align_err)
+                        )
+                        self.desired_cmd_pub.publish(align_cmd)
+                        self._publish_status('NAVIGATING')
+                        return
                 self.desired_cmd_pub.publish(Twist())
                 self._publish_status('GOAL_REACHED')
                 self.publish_mission_active()
@@ -423,20 +456,50 @@ class NavigationInterfaceNode(Node):
                     continue
                 nx, ny = self.waypoints[self.wp_idx + 1]
                 d_next = math.hypot(nx - rx, ny - ry)
-                if d_wp < 0.35 and d_next < d_wp and d_next < 0.9:
+                if d_wp < 0.25 and d_next < d_wp and d_next < 0.9:
                     self.wp_idx += 1
                     continue
                 break
 
             tx, ty = self.waypoints[self.wp_idx]
-            dx = tx - rx
-            dy = ty - ry
-            dist_wp = math.hypot(dx, dy)
+            # Look ahead along straight corridor segments up to lookahead_dist_m, stopping at corners >= 35 deg
+            lx, ly = tx, ty
+            accum_d = math.hypot(tx - rx, ty - ry)
+            seg_dir = math.atan2(ty - ry, tx - rx) if accum_d > 0.05 else ryaw
+            idx_la = self.wp_idx
+            while idx_la + 1 < len(self.waypoints) and accum_d < self.lookahead_dist_m:
+                ax, ay = self.waypoints[idx_la]
+                bx, by = self.waypoints[idx_la + 1]
+                seg_l = math.hypot(bx - ax, by - ay)
+                if seg_l < 0.05:
+                    idx_la += 1
+                    continue
+                next_dir = math.atan2(by - ay, bx - ax)
+                if abs(_wrap_angle(next_dir - seg_dir)) >= math.radians(22.0):
+                    break
+                rem = self.lookahead_dist_m - accum_d
+                if seg_l <= rem:
+                    lx, ly = bx, by
+                    accum_d += seg_l
+                    idx_la += 1
+                else:
+                    ratio = rem / seg_l
+                    lx = ax + ratio * (bx - ax)
+                    ly = ay + ratio * (by - ay)
+                    break
+
+            dx = lx - rx
+            dy = ly - ry
+            dist_wp = math.hypot(tx - rx, ty - ry)
             target_yaw = math.atan2(dy, dx)
             yaw_err = _wrap_angle(target_yaw - ryaw)
 
             cmd = Twist()
-            cmd.angular.z = max(-self.max_yaw_rate, min(self.max_yaw_rate, self.yaw_gain * yaw_err))
+            if abs(yaw_err) <= self.yaw_deadband_rad:
+                cmd.angular.z = 0.0
+            else:
+                err_eff = yaw_err - math.copysign(self.yaw_deadband_rad, yaw_err)
+                cmd.angular.z = max(-self.max_yaw_rate, min(self.max_yaw_rate, self.yaw_gain * err_eff))
 
             speed = min(self.max_speed, 0.75 * dist_goal + 0.20)
             speed = max(0.20, speed)
@@ -446,12 +509,13 @@ class NavigationInterfaceNode(Node):
                 nx, ny = self.waypoints[self.wp_idx + 1]
                 ndx, ndy = nx - tx, ny - ty
                 if math.hypot(ndx, ndy) > 0.05:
-                    turn_ang = abs(_wrap_angle(math.atan2(ndy, ndx) - target_yaw))
+                    wp_dir = math.atan2(ty - ry, tx - rx)
+                    turn_ang = abs(_wrap_angle(math.atan2(ndy, ndx) - wp_dir))
                     if turn_ang >= math.radians(40.0):
                         corner_cap = 0.20 + 0.14 * (dist_wp / 1.2)
                         speed = min(speed, corner_cap)
 
-            if abs(yaw_err) > math.radians(38.0) and self.avoidance_status != 'AVOIDING':
+            if abs(yaw_err) > math.radians(38.0):
                 cmd.linear.x = 0.0
                 cmd.linear.y = 0.0
             elif self.avoidance_status == 'AVOIDING' and abs(yaw_err) <= math.radians(105.0):
@@ -461,7 +525,8 @@ class NavigationInterfaceNode(Node):
             elif abs(yaw_err) <= math.radians(105.0):
                 cmd.linear.x = speed * max(0.25, math.cos(yaw_err))
                 if abs(yaw_err) < math.radians(35.0):
-                    cmd.linear.y = 0.30 * speed * math.sin(yaw_err)
+                    # Correct small lateral corridor deviations gently without wagging yaw
+                    cmd.linear.y = 0.25 * speed * math.sin(yaw_err)
 
             self.desired_cmd_pub.publish(cmd)
             if self.avoidance_status == 'AVOIDING':
@@ -478,7 +543,7 @@ class NavigationInterfaceNode(Node):
         return CancelResponse.ACCEPT
 
     def execute_navigate_action(self, goal_handle):
-        self._accept_goal(goal_handle.request.pose)
+        my_seq = self._accept_goal(goal_handle.request.pose)
         feedback = NavigateToPose.Feedback()
         result = NavigateToPose.Result()
         start_time = time.monotonic()
@@ -486,19 +551,27 @@ class NavigationInterfaceNode(Node):
         while rclpy.ok():
             if goal_handle.is_cancel_requested:
                 with self.lock:
-                    self.goal_xy = None
-                    self._publish_status('CANCELLED')
-                    self.publish_mission_active()
-                self.desired_cmd_pub.publish(Twist())
+                    if my_seq == self.goal_seq:
+                        self.goal_xy = None
+                        self._publish_status('CANCELLED')
+                        self.publish_mission_active()
+                        self.desired_cmd_pub.publish(Twist())
                 goal_handle.canceled()
                 result.error_code = 0
                 result.error_msg = 'Navigation cancelled'
                 return result
 
             with self.lock:
+                cur_seq = self.goal_seq
                 state = self.nav_state
                 goal = self.goal_xy
                 rec = self.recoveries
+
+            if cur_seq != my_seq:
+                goal_handle.abort()
+                result.error_code = 1
+                result.error_msg = 'Navigation preempted by newer goal'
+                return result
 
             pose = self._get_robot_pose_map()
             if pose is not None and goal is not None:

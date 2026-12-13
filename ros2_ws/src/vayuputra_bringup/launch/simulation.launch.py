@@ -32,10 +32,13 @@ def _launch_setup(context, *args, **kwargs):
     world = LaunchConfiguration('world').perform(context)
     headless = LaunchConfiguration('headless').perform(context).lower() == 'true'
     enable_rviz = LaunchConfiguration('rviz').perform(context).lower() == 'true'
+    auto_mission = LaunchConfiguration('auto_mission').perform(context).lower() == 'true'
 
     px4_env = {'PX4_GZ_WORLD': world}
     if world == 'maze_test':
         px4_env['PX4_GZ_MODEL_POSE'] = '-6.9,6.8,0.2,0,0,-1.5708'
+    elif world == 'nidar_arena':
+        px4_env['PX4_GZ_MODEL_POSE'] = '-6.655,7.565,0.2,0,0,-1.5708'
     if headless:
         px4_env['HEADLESS'] = '1'
 
@@ -144,6 +147,15 @@ def _launch_setup(context, *args, **kwargs):
         output='screen',
     )
 
+    # 13. Autonomous maze mission state machine (exploration -> RTL -> landing)
+    maze_mission = Node(
+        package='vayuputra_mission',
+        executable='autonomous_maze_mission',
+        name='autonomous_maze_mission',
+        parameters=[{'use_sim_time': True, 'auto_start': auto_mission}],
+        output='screen',
+    )
+
     actions = [
         px4,
         agent,
@@ -157,6 +169,7 @@ def _launch_setup(context, *args, **kwargs):
         obstacle_avoidance,
         navigation_interface,
         flight_controller,
+        maze_mission,
     ]
 
     # 13. RViz
@@ -177,5 +190,6 @@ def generate_launch_description():
         DeclareLaunchArgument('world', default_value='airmouse_map'),
         DeclareLaunchArgument('headless', default_value='false'),
         DeclareLaunchArgument('rviz', default_value='true'),
+        DeclareLaunchArgument('auto_mission', default_value='false'),
         OpaqueFunction(function=_launch_setup),
     ])
