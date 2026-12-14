@@ -236,12 +236,12 @@ class ObstacleAvoidanceNode(Node):
             cmd.linear.y -= proj * uy
 
         # Gentle repulsive push away from obstacle and crawl-speed cap near walls
-        push = 0.35 * (em_dist - min_r) / em_dist + 0.14
+        push = 0.30 * (em_dist - min_r) / em_dist + 0.10
         cmd.linear.x -= push * ux
         cmd.linear.y -= push * uy
         spd = math.hypot(cmd.linear.x, cmd.linear.y)
-        if spd > 0.18:
-            s = 0.18 / spd
+        if spd > 0.14:
+            s = 0.14 / spd
             cmd.linear.x *= s
             cmd.linear.y *= s
         return cmd, min_r
@@ -257,14 +257,14 @@ class ObstacleAvoidanceNode(Node):
         in_corridor = left_min < 0.85 and right_min < 0.85
         vy = 0.0
         if in_corridor:
-            vy = max(-0.22, min(0.22, 0.85 * (left_min - right_min)))
+            vy = max(-0.18, min(0.18, 0.80 * (left_min - right_min)))
         else:
-            # One-sided corner/wall buffer: stay at least 0.54 m from side walls (rotor tip = 0.386 m)
-            if left_min < 0.54:
-                vy -= 0.90 * (0.54 - left_min)
-            if right_min < 0.54:
-                vy += 0.90 * (0.54 - right_min)
-            vy = max(-0.22, min(0.22, vy))
+            # Gentle one-sided wall buffer only when close (<0.46 m) so junctions don't push sideways
+            if left_min < 0.46:
+                vy -= 0.60 * (0.46 - left_min)
+            if right_min < 0.46:
+                vy += 0.60 * (0.46 - right_min)
+            vy = max(-0.14, min(0.14, vy))
         return vy, in_corridor
 
     def control_loop(self):
@@ -366,10 +366,10 @@ class ObstacleAvoidanceNode(Node):
                 self._publish_status('NAVIGATION_ALLOWED', 'NAVIGATION_ALLOWED')
             return
 
-        # Desired heading is blocked -> evaluate forward-hemisphere polar headings (never U-turn >95 deg from goal)
+        # Desired heading is blocked -> evaluate forward-hemisphere polar headings (stay coordinated with global route)
         clearances, side_margins = self._evaluate_all_candidates(half_w)
         ang_to_des = np.abs(np.arctan2(np.sin(self.candidate_angles - theta_des), np.cos(self.candidate_angles - theta_des)))
-        forward_hemisphere = ang_to_des <= math.radians(95.0)
+        forward_hemisphere = ang_to_des <= math.radians(70.0)
 
         safe_mask = forward_hemisphere & (clearances >= 1.35)
         if not np.any(safe_mask):
@@ -393,7 +393,7 @@ class ObstacleAvoidanceNode(Node):
                 wall_pen = max(0.0, 0.44 - float(side_margins[idx])) * 4.0
                 capped_clear = min(float(clearances[idx]), 1.65)
                 cost = (
-                    2.2 * ang_diff
+                    3.0 * ang_diff
                     + 1.0 * hist_diff
                     - 1.0 * capped_clear
                     - 1.0 * float(side_margins[idx])

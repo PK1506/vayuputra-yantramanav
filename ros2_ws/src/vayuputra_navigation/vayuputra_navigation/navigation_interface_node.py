@@ -433,15 +433,8 @@ class NavigationInterfaceNode(Node):
                         self.desired_cmd_pub.publish(Twist())
                         return
                 else:
-                    # Wait briefly for SLAM /map, or use direct waypoint fallback after 2s
-                    if (now - self.mission_start_wall) > 2.0 and not self.waypoints:
-                        self.waypoints = [(rx, ry), (gx, gy)]
-                        self.wp_idx = 1
-                        self.replan_needed = False
-                        self._publish_plan_msg(self.waypoints)
-                    else:
-                        self.desired_cmd_pub.publish(Twist())
-                        return
+                    self.desired_cmd_pub.publish(Twist())
+                    return
 
             if not self.waypoints or self.wp_idx >= len(self.waypoints):
                 self.desired_cmd_pub.publish(Twist())
@@ -456,7 +449,10 @@ class NavigationInterfaceNode(Node):
                     continue
                 nx, ny = self.waypoints[self.wp_idx + 1]
                 d_next = math.hypot(nx - rx, ny - ry)
-                if d_wp < 0.25 and d_next < d_wp and d_next < 0.9:
+                seg_a = math.atan2(wy - ry, wx - rx) if d_wp > 0.05 else ryaw
+                seg_b = math.atan2(ny - wy, nx - wx) if math.hypot(nx - wx, ny - wy) > 0.05 else seg_a
+                is_corner = abs(_wrap_angle(seg_b - seg_a)) >= math.radians(28.0)
+                if (not is_corner) and d_wp < 0.25 and d_next < d_wp and d_next < 0.9:
                     self.wp_idx += 1
                     continue
                 break
@@ -504,29 +500,25 @@ class NavigationInterfaceNode(Node):
             speed = min(self.max_speed, 0.75 * dist_goal + 0.20)
             speed = max(0.20, speed)
 
-            # Decelerate smoothly when approaching a sharp upcoming corner
-            if self.wp_idx + 1 < len(self.waypoints) and dist_wp < 1.2 and dist_wp > 0.05:
+            # Decelerate smoothly when approaching a corridor turn
+            if self.wp_idx + 1 < len(self.waypoints) and dist_wp < 1.0 and dist_wp > 0.05:
                 nx, ny = self.waypoints[self.wp_idx + 1]
                 ndx, ndy = nx - tx, ny - ty
                 if math.hypot(ndx, ndy) > 0.05:
                     wp_dir = math.atan2(ty - ry, tx - rx)
                     turn_ang = abs(_wrap_angle(math.atan2(ndy, ndx) - wp_dir))
-                    if turn_ang >= math.radians(40.0):
-                        corner_cap = 0.20 + 0.14 * (dist_wp / 1.2)
+                    if turn_ang >= math.radians(28.0):
+                        corner_cap = 0.14 + 0.14 * (dist_wp / 1.0)
                         speed = min(speed, corner_cap)
 
-            if abs(yaw_err) > math.radians(38.0):
+            # Rotate in place until aligned with corridor direction before translating
+            if abs(yaw_err) > math.radians(25.0):
                 cmd.linear.x = 0.0
                 cmd.linear.y = 0.0
-            elif self.avoidance_status == 'AVOIDING' and abs(yaw_err) <= math.radians(105.0):
-                # Keep desired travel vector alive in body frame while local avoidance steers around obstacles
-                cmd.linear.x = speed * math.cos(yaw_err)
-                cmd.linear.y = speed * math.sin(yaw_err)
-            elif abs(yaw_err) <= math.radians(105.0):
+            else:
                 cmd.linear.x = speed * max(0.25, math.cos(yaw_err))
-                if abs(yaw_err) < math.radians(35.0):
-                    # Correct small lateral corridor deviations gently without wagging yaw
-                    cmd.linear.y = 0.25 * speed * math.sin(yaw_err)
+                if abs(yaw_err) < math.radians(15.0):
+                    cmd.linear.y = 0.15 * speed * math.sin(yaw_err)
 
             self.desired_cmd_pub.publish(cmd)
             if self.avoidance_status == 'AVOIDING':

@@ -224,16 +224,30 @@ class AStarPlanner:
             n = len(raw_pts)
             while idx < n - 1:
                 next_idx = idx + 1
-                # Greedy furthest line-of-sight jump while preserving clearance
+                # Greedy line-of-sight smoothing ONLY along near-collinear corridor segments
+                # (never skip corner vertices with >0.14 m lateral deviation from the chord)
                 for cand in range(n - 1, idx + 1, -1):
-                    r_a, c_a = self._world_to_cell(raw_pts[idx][0], raw_pts[idx][1], ox, oy, res)
-                    r_b, c_b = self._world_to_cell(raw_pts[cand][0], raw_pts[cand][1], ox, oy, res)
+                    ax, ay = raw_pts[idx]
+                    bx, by = raw_pts[cand]
+                    seg_l = math.hypot(bx - ax, by - ay)
+                    if seg_l < 1e-6:
+                        continue
+                    max_dev = 0.0
+                    for k in range(idx + 1, cand):
+                        px, py = raw_pts[k]
+                        dev = abs((bx - ax) * (ay - py) - (ax - px) * (by - ay)) / seg_l
+                        if dev > max_dev:
+                            max_dev = dev
+                    if max_dev > 0.14:
+                        continue
+                    r_a, c_a = self._world_to_cell(ax, ay, ox, oy, res)
+                    r_b, c_b = self._world_to_cell(bx, by, ox, oy, res)
                     req_clear = min(
                         float(dist_m[r_a, c_a]),
                         float(dist_m[r_b, c_b]),
                         self.soft_clearance_radius * 0.85,
                     )
-                    req_clear = max(req_clear, self.robot_radius + 0.05)
+                    req_clear = max(req_clear, self.robot_radius + 0.06)
                     if self._segment_clear(
                         raw_pts[idx], raw_pts[cand], ox, oy, res, blocked, dist_m, req_clear
                     ):
@@ -298,7 +312,7 @@ class AStarPlanner:
         soft_mask = dist_m < self.soft_clearance_radius
         if np.any(soft_mask):
             norm_pen = np.clip((self.soft_clearance_radius - dist_m[soft_mask]) / clear_span, 0.0, 1.0)
-            cell_cost[soft_mask] += 4.0 * (norm_pen ** 2)
+            cell_cost[soft_mask] += 8.0 * (norm_pen ** 2)
 
         neighbors = [
             (-1, 0, 1.0),
