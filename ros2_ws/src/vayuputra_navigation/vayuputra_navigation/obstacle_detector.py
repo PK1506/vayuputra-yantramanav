@@ -14,6 +14,7 @@ class ObstacleDetector(Node):
         # Configurable parameters
         self.declare_parameter('obstacle_threshold', 1.0)
         self.declare_parameter('front_angle_deg', 30.0)
+        self.declare_parameter('publish_interval', 0.5)
 
         self.threshold = float(
             self.get_parameter('obstacle_threshold').value
@@ -23,14 +24,22 @@ class ObstacleDetector(Node):
             float(self.get_parameter('front_angle_deg').value)
         )
 
+        self.publish_interval = float(
+            self.get_parameter('publish_interval').value
+        )
+
         if self.threshold <= 0:
             raise ValueError('obstacle_threshold must be positive')
 
         if not 0 < self.front_angle <= math.pi:
             raise ValueError('front_angle_deg must be between 0 and 180')
 
-        # Track previous status
+        if self.publish_interval <= 0:
+            raise ValueError('publish_interval must be positive')
+
+        # Latest obstacle status
         self.previous_status = None
+        self.latest_message = 'UNKNOWN | Waiting for LiDAR data'
 
         # Subscribe to LiDAR
         self.subscription = self.create_subscription(
@@ -47,13 +56,23 @@ class ObstacleDetector(Node):
             10
         )
 
+        # Publish status periodically
+        self.publish_timer = self.create_timer(
+            self.publish_interval,
+            self.publish_status
+        )
+
         self.get_logger().info(
-            'Improved Vayuputra Obstacle Detector Started'
+            'Vayuputra Obstacle Detector Started'
         )
 
         self.get_logger().info(
             f'Threshold: {self.threshold:.2f} m | '
             f'Front angle: +/-{math.degrees(self.front_angle):.1f} degrees'
+        )
+
+        self.get_logger().info(
+            f'Publishing interval: {self.publish_interval:.2f} seconds'
         )
 
     def scan_callback(self, msg):
@@ -67,7 +86,7 @@ class ObstacleDetector(Node):
             # Analyse only the front region
             if -self.front_angle <= angle <= self.front_angle:
 
-                # Ignore invalid or out-of-range readings
+                # Ignore invalid readings
                 if (
                     math.isfinite(distance)
                     and msg.range_min <= distance <= msg.range_max
@@ -79,10 +98,12 @@ class ObstacleDetector(Node):
 
         # Classify the path
         if not math.isfinite(nearest_distance):
+
             status = 'UNKNOWN'
             message = 'UNKNOWN | No valid front LiDAR readings'
 
         elif nearest_distance < self.threshold:
+
             status = 'BLOCKED'
             message = (
                 f'BLOCKED | Nearest obstacle: '
@@ -90,23 +111,28 @@ class ObstacleDetector(Node):
             )
 
         else:
+
             status = 'CLEAR'
             message = (
                 f'CLEAR | Nearest obstacle: '
                 f'{nearest_distance:.2f} m'
             )
 
-        # Publish only when the status changes
+        # Update latest status
+        self.latest_message = message
+
+        # Log only when status changes
         if status != self.previous_status:
 
-            result = String()
-            result.data = message
-
-            self.publisher.publish(result)
-
             self.get_logger().info(message)
-
             self.previous_status = status
+
+    def publish_status(self):
+
+        result = String()
+        result.data = self.latest_message
+
+        self.publisher.publish(result)
 
 
 def main(args=None):

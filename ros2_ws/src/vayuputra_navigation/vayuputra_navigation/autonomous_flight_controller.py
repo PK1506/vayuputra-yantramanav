@@ -207,11 +207,10 @@ class AutonomousFlightController(Node):
 
     def _set_flight_state(self, state: str):
         self.flight_state = state
-        if state != self.last_published_state:
-            msg = String()
-            msg.data = state
-            self.flight_state_pub.publish(msg)
-            self.last_published_state = state
+        msg = String()
+        msg.data = state
+        self.flight_state_pub.publish(msg)
+        self.last_published_state = state
 
     def _is_position_valid(self, now: float) -> bool:
         if self.local_position is None:
