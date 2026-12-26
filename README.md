@@ -8,9 +8,13 @@ station.
 ## Repository status
 
 The repository is at its initial implementation stage. The ROS 2 workspace
-currently contains `vayuputra_interfaces`, which defines the first
-perception-to-mapping/GCS message contract. The other directories below are
-scaffolding placeholders; their components are not implemented yet.
+contains `vayuputra_interfaces`, which defines the first
+perception-to-mapping/GCS message contract, and
+[`vayuputra_detection`](ros2_ws/src/vayuputra_detection/README.md), which
+associates RGB person detections with planar LiDAR returns. The sensor drivers
+and RGB detector run separately. The
+[Gazebo rescue maze](simulation/gazebo/README.md) demonstrates takeoff,
+GPS-denied exploration, live 2D mapping, and survivor tagging.
 
 ```text
 firmware/
@@ -23,7 +27,7 @@ ros2_ws/
     ├── vayuputra_navigation/
     ├── vayuputra_exploration/
     ├── vayuputra_mission/
-    ├── vayuputra_detection/
+    ├── vayuputra_detection/  # RGB boxes and planar LiDAR association
     └── vayuputra_mavlink/
 simulation/
 ├── gazebo/

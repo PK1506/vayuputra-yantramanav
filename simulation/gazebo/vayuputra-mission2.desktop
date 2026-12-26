@@ -1,0 +1,9 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Vayuputra Mission 2
+Comment=Launch the GPS-denied rescue mission in Gazebo and RViz
+Exec=/home/earthseekerx/Documents/vayuputra-yantramanav/simulation/gazebo/start_desktop.sh
+Icon=applications-science
+Terminal=true
+Categories=Education;Robotics;
