@@ -20,8 +20,8 @@ fi
 maze_flags=()
 mission_flags=()
 if [[ "${VAYUPUTRA_MAZE:-}" == gzmaze ]]; then
-  maze_flags=(--gzmaze)
-  mission_flags=(--mission2)
+  maze_flags=(--gzmaze --layout "${VAYUPUTRA_MAZE_LAYOUT:-standard}")
+  mission_flags=(--mission2 --layout "${VAYUPUTRA_MAZE_LAYOUT:-standard}")
   if [[ -n "${VAYUPUTRA_MAZE_SEED:-}" ]]; then
     maze_flags+=(--seed "$VAYUPUTRA_MAZE_SEED")
   fi

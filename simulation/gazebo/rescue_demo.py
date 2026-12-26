@@ -1,11 +1,11 @@
 """Run the ROS side of the Gazebo maze demo."""
 
+import argparse
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from copy import copy
 import csv
 from pathlib import Path
-from sys import argv
 
 import cv2
 from geometry_msgs.msg import Point, TransformStamped, Twist
@@ -24,7 +24,7 @@ from vision_msgs.msg import Detection2D, Detection2DArray, ObjectHypothesisWithP
 from visualization_msgs.msg import Marker, MarkerArray
 from geometry_msgs.msg import PoseStamped
 
-from gzmaze_layout import DOOR_Y, MAZE_BOUNDS
+from gzmaze_layout import DOOR_Y, LAYOUTS, STANDARD
 from maze_navigation import (
     ExplorationMap, PathHeading, ScanOdometry, SURVIVOR_STANDOFF, TRANSIT_CAMERA_CONE, WALL_STANDOFF,
     angle_difference, bounded_velocity, camera_speed_scale,
@@ -37,7 +37,6 @@ HEIGHT = 1.03
 MAX_SPEED = 1.28
 BRAKING = 1.65
 HOME = np.zeros(2)
-ENTRY_POINT = np.array([0., DOOR_Y + 1.05])
 
 
 def wrap(angle):
@@ -60,13 +59,15 @@ def to_transform(stamp, parent, child, xyz, rotation):
 
 
 class RescueDemo(Node):
-    def __init__(self, output, mission2):
+    def __init__(self, output, mission2, layout=STANDARD):
         super().__init__('gazebo_rescue_demo', parameter_overrides=[
             rclpy.parameter.Parameter('use_sim_time', value=True),
         ])
         self.output = output
         self.mission2 = mission2
-        self.mapping = ExplorationMap(bounds=MAZE_BOUNDS if mission2 else None)
+        self.bounds = layout.bounds
+        self.entry_point = np.array(layout.center(*layout.entry))
+        self.mapping = ExplorationMap(bounds=self.bounds if mission2 else None)
         self.phase = 'takeoff'
         self.airborne_since = None
         self.empty_plans = 0
@@ -130,7 +131,7 @@ class RescueDemo(Node):
         self.grid_dwell = 0.
         self.last_tick = None
         self.escape_cell = False
-        self.grid_origin = np.array(MAZE_BOUNDS[:2])
+        self.grid_origin = np.array(self.bounds[:2])
 
         self.static_tf = StaticTransformBroadcaster(self)
         self.live_tf = TransformBroadcaster(self)
@@ -626,7 +627,7 @@ class RescueDemo(Node):
         if self.last_gcs_contact is not None and now - self.last_gcs_contact > 3.0:
             self.request_return('Ground station heartbeat lost')
         if self.mission2:
-            left, bottom, right, top = MAZE_BOUNDS
+            left, bottom, right, top = self.bounds
             x, y = position
             in_arena = left <= x <= right and bottom <= y <= top
             in_portal = abs(x) <= 0.70 and -0.38 <= y <= bottom
@@ -637,7 +638,7 @@ class RescueDemo(Node):
         if self.airborne_since is not None and now - self.airborne_since > self.deadline:
             self.request_return('Time budget reserved for safe exit')
 
-        if self.phase == 'enter' and np.linalg.norm(position - ENTRY_POINT) < 0.25:
+        if self.phase == 'enter' and np.linalg.norm(position - self.entry_point) < 0.25:
             self.phase = 'search'
             self.route = []
             self.get_logger().info('Entered through the designated portal')
@@ -651,7 +652,7 @@ class RescueDemo(Node):
         if self.phase in ('enter', 'return'):
             self.mode = 'Entering through launch portal' if self.phase == 'enter' else 'Returning through launch portal'
             if not self.route and (self.pending_plan is not None or now - self.last_plan > 0.45):
-                destination = ENTRY_POINT if self.phase == 'enter' else HOME
+                destination = self.entry_point if self.phase == 'enter' else HOME
                 plan = self.poll_plan(position, destination=destination)
                 if plan is not None:
                     self.route, _ = plan
@@ -756,8 +757,8 @@ class RescueDemo(Node):
             label.scale.z = 0.26
             label.color.r = label.color.g = label.color.b = label.color.a = 1.
             if self.mission2:
-                col = int(np.floor(point[0] - MAZE_BOUNDS[0])) + 1
-                row = int(np.floor(point[1] - MAZE_BOUNDS[1])) + 1
+                col = int(np.floor(point[0] - self.bounds[0])) + 1
+                row = int(np.floor(point[1] - self.bounds[1])) + 1
                 label.text = f'S{index + 1} [{col}, {row}]'
             else:
                 label.text = f'S{index + 1}'
@@ -785,7 +786,7 @@ class RescueDemo(Node):
 
 
     def publish_competition_grid(self, header, occupancy):
-        left, bottom, _, _ = MAZE_BOUNDS
+        left, bottom, _, _ = self.bounds
         grid = OccupancyGrid(header=header)
         grid.info.resolution = 1.
         grid.info.width = grid.info.height = 15
@@ -806,10 +807,14 @@ class RescueDemo(Node):
 
 
 def main():
-    output = Path(argv[1])
-    output.mkdir(parents=True, exist_ok=True)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('output', type=Path)
+    parser.add_argument('--mission2', action='store_true')
+    parser.add_argument('--layout', choices=LAYOUTS, default='standard')
+    args = parser.parse_args()
+    args.output.mkdir(parents=True, exist_ok=True)
     rclpy.init(args=[])
-    demo = RescueDemo(output, mission2='--mission2' in argv[2:])
+    demo = RescueDemo(args.output, mission2=args.mission2, layout=LAYOUTS[args.layout])
     try:
         rclpy.spin(demo)
     except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):

@@ -67,8 +67,22 @@ perimeter doorway, two island roundabouts, at least six dead ends, and six
 mannequins. The vehicle launches from a 2 ft square pad outside the doorway.
 Set `VAYUPUTRA_MAZE_SEED` to replay a seed printed by the launcher.
 
+To fly the benchmark layout with 64 rooms, ten dead ends, four roundabouts,
+and six survivors in the same 15 m mission area:
+
+```bash
+VAYUPUTRA_MAZE_LAYOUT=challenge VAYUPUTRA_MAZE_SEED=2805360208 VAYUPUTRA_RVIZ=1 \
+  bash simulation/gazebo/run_mission2.sh --gui /tmp/vayuputra-challenge
+```
+
+The challenge generator keeps a single doorway and preserves the planner's
+clearance settings. Its nominal straight corridor width is 1.65 m. Each
+trial writes `maze.json` with its seed, bounds, and topology counts.
+
 The planner chooses reachable frontier positions and camera viewing angles
-that reveal unobserved space. The quad follows a stable lookahead bearing,
+that reveal unobserved space. It traces candidate camera headings in one
+batch with the same ray angles and visibility scoring as the original planner.
+The quad follows a stable lookahead bearing,
 slows toward the edge of a 30° usable half-angle, and brakes before turning
 when the path is outside the camera view. The route follower skips safely
 passed waypoints, and cell-dwell recovery favors less recently visited cells.
@@ -101,6 +115,17 @@ For an exported overview after the run:
 
 ```bash
 python3 simulation/gazebo/render_run.py /tmp/vayuputra-maze /tmp/maze-preview.png
+```
+
+To compare two flights, preserve a copy of each `map.npz` at the same
+simulation-time checkpoint. Store the copies under the same filename in
+their trial directories. The comparison checks that both flights used the
+same world and reports map coverage, path length, survivor matches, and
+camera alignment. Survivor ground truth is used for offline comparison.
+
+```bash
+python3 simulation/gazebo/compare_runs.py /tmp/baseline/run-1 /tmp/revised/run-1 \
+  --snapshot map-060.npz
 ```
 
 Use `--headless` with working Ogre2 EGL, or `--server` to omit the Gazebo GUI

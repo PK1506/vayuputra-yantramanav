@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from argparse import ArgumentParser
+import json
 from secrets import randbits
 import xml.etree.ElementTree as ET
 
@@ -203,7 +204,7 @@ def show_maze_view(world, renderer, center_x, center_y, height):
         child(properties, 'property', '5', type='double', key='height')
 
 
-def make_world(path, renderer, cpu_lidar, complex_maze=False, seed=None):
+def make_world(path, renderer, cpu_lidar, complex_maze=False, seed=None, layout=gzmaze_layout.STANDARD):
     sdf = ET.Element('sdf', version='1.9')
     world = child(sdf, 'world', name='rescue_maze')
     child(world, 'gravity', f'0 0 -{GRAVITY}')
@@ -236,13 +237,17 @@ def make_world(path, renderer, cpu_lidar, complex_maze=False, seed=None):
     center_x, center_y, floor_x, floor_y, camera_z = 6, 4.5, 17, 14, 17.4
     if complex_maze:
         seed = randbits(32) if seed is None else seed
-        walls_from_mz, survivors, dead_ends = gzmaze_layout.build(path, seed)
+        walls_from_mz, survivors, metrics = gzmaze_layout.build(path, seed, layout)
         walls = [(f'mz_wall_{i}', *wall) for i, wall in enumerate(walls_from_mz)]
-        center_x, center_y = gzmaze_layout.center(3, 3)
+        west, south, east, north = layout.bounds
+        center_x, center_y = (west + east) / 2, (south + north) / 2
         # Keep a solid staging floor under the pad outside the arena envelope.
         floor_x, floor_y = 15.1, 19.8
         camera_z = 24.6
-        print(f'gzmaze seed {seed}: {dead_ends} dead ends, two roundabouts, {len(survivors)} survivors')
+        metrics.update(seed=seed, bounds=layout.bounds, survivors=len(survivors))
+        path.with_name('maze.json').write_text(json.dumps(metrics, indent=2) + '\n')
+        print(f'gzmaze seed {seed}: {metrics["dead_ends"]} dead ends, '
+              f'{metrics["roundabouts"]} roundabouts, {metrics["cycles"]} cycles, {len(survivors)} survivors')
 
     floor = static_link(world, 'floor', (center_x, center_y, -0.105))
     box(floor, 'slab', (floor_x, floor_y, 0.21), (0, 0, 0), '0.31 0.37 0.44 1', True)
@@ -252,7 +257,8 @@ def make_world(path, renderer, cpu_lidar, complex_maze=False, seed=None):
         roof = static_link(world, 'ceiling_limit', (center_x, center_y, 2.50))
         collision = child(roof, 'collision', name='ceiling')
         dimensions = child(child(collision, 'geometry'), 'box')
-        child(dimensions, 'size', '14.9 14.9 0.10')
+        span = layout.size * layout.pitch + gzmaze_layout.WALL_THICKNESS
+        child(dimensions, 'size', f'{span} {span} 0.10')
     for name, x, y, width, depth in walls:
         wall = static_link(world, name, (x, y, 0))
         box(wall, 'wall', (width, depth, 2.5), (0, 0, 1.25), '0.70 0.76 0.81 1', True)
@@ -260,12 +266,12 @@ def make_world(path, renderer, cpu_lidar, complex_maze=False, seed=None):
     for index, (x, y, direction) in enumerate(survivors, start=1):
         add_person(world, f'survivor_{index}', x, y, direction)
     if complex_maze:
-        for index, (row, col) in enumerate(gzmaze_layout.LOOPS, start=1):
-            x, y = gzmaze_layout.center(row, col)
-            half = gzmaze_layout.PITCH / 2
+        for index, (row, col) in enumerate(layout.roundabouts, start=1):
+            x, y = layout.center(row, col)
+            half = layout.pitch / 2
             island = static_link(world, f'roundabout_{index}', (x + half, y - half, 0))
             for part in range(4):
-                box(island, f'island_{part}', (0.82, 0.36, 1.24),
+                box(island, f'island_{part}', (0.82 * layout.pitch / 2.1, 0.36 * layout.pitch / 2.1, 1.24),
                     (0, 0, 0.62, 0, 0, part * 0.7853982), '0.84 0.60 0.18 1', True)
         show_maze_view(world, renderer, center_x, center_y, 31)
     add_drone(world, cpu_lidar)
@@ -295,5 +301,6 @@ if __name__ == '__main__':
     parser.add_argument('--cpu-lidar', action='store_true')
     parser.add_argument('--gzmaze', action='store_true')
     parser.add_argument('--seed', type=int)
+    parser.add_argument('--layout', choices=gzmaze_layout.LAYOUTS, default='standard')
     args = parser.parse_args()
-    make_world(args.output, args.renderer, args.cpu_lidar, args.gzmaze, args.seed)
+    make_world(args.output, args.renderer, args.cpu_lidar, args.gzmaze, args.seed, gzmaze_layout.LAYOUTS[args.layout])

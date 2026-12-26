@@ -188,11 +188,18 @@ class ExplorationMap:
         self.seen_camera.ravel()[visible] = True
 
     def visible_cells(self, occupancy, position, headings, reach):
+        index, values, unobstructed = self.trace_view_rays(occupancy, position, self.view_ray_offsets(headings, reach))
+        # An unknown cell ends the line of sight. The first such cell is a frontier.
+        return np.unique(index[unobstructed & (values == -1)]), np.unique(index[unobstructed & (values == 0)])
+
+    def view_ray_offsets(self, headings, reach):
         directions = np.column_stack((np.cos(headings), np.sin(headings)))
-        samples = position + directions[:, None] * np.arange(
+        return directions[:, None] * np.arange(
             self.resolution, reach, self.resolution
         )[None, :, None]
-        cells = self.cell(samples)
+
+    def trace_view_rays(self, occupancy, position, offsets):
+        cells = self.cell(position + offsets)
         height, width = occupancy.shape
         x, y = np.moveaxis(cells, -1, 0)
         in_bounds = (x >= 0) & (y >= 0) & (x < width) & (y < height)
@@ -200,13 +207,10 @@ class ExplorationMap:
         values = occupancy.ravel()[index]
         clear = (values == 0) & in_bounds
         unobstructed = np.concatenate(
-            (np.ones((len(headings), 1), dtype=bool), np.logical_and.accumulate(clear, axis=1)[:, :-1]),
+            (np.ones((len(offsets), 1), dtype=bool), np.logical_and.accumulate(clear, axis=1)[:, :-1]),
             axis=1,
         ) & in_bounds
-        # An unknown cell ends the line of sight. The first such cell is a frontier.
-        unknown = np.unique(index[unobstructed & (values == -1)])
-        visible = np.unique(index[unobstructed & clear])
-        return unknown, visible
+        return index, values, unobstructed
 
     def traversable(self, people):
         occupancy = self.occupancy()
@@ -327,19 +331,21 @@ class ExplorationMap:
             if len(selected) >= 26:
                 break
         angles = np.linspace(-np.pi, np.pi, 16, endpoint=False)
+        camera_angles = angles[:, None] + np.linspace(-CAMERA_HALF_FOV, CAMERA_HALF_FOV, 17)
+        camera_offsets = self.view_ray_offsets(camera_angles.ravel(), VIEW_RADIUS)
+        unseen_flat = unseen_zone.ravel()
         best_score, goal, yaw = -np.inf, None, heading
         for k in selected:
             candidate_xy = positions[k]
             frontiers, _ = self.visible_cells(occupancy, candidate_xy, angles, 5.2)
             scan_gain = np.count_nonzero(unknown_zone.ravel()[frontiers])
-            yaw_scores = []
-            for angle in angles:
-                _, view = self.visible_cells(
-                    occupancy, candidate_xy, angle + np.linspace(-CAMERA_HALF_FOV, CAMERA_HALF_FOV, 17),
-                    VIEW_RADIUS,
-                )
-                yaw_scores.append(np.count_nonzero(unseen_zone.ravel()[view]))
-            yaw_scores = np.asarray(yaw_scores)
+            # Trace every camera heading in one batch and count each new cell once per view.
+            indices, _, visible = self.trace_view_rays(occupancy, candidate_xy, camera_offsets)
+            new_pixels = visible & unseen_flat[indices]
+            yaw_scores = np.array([
+                np.unique(index[mask]).size
+                for index, mask in zip(indices.reshape(len(angles), -1), new_pixels.reshape(len(angles), -1))
+            ])
             arrival = heading if np.linalg.norm(displacement[k]) < 0.3 else np.arctan2(*displacement[k][::-1])
             rotation_cost = 2.5 * (1 - np.cos(angles - arrival))
             fresh = np.ones(len(angles), dtype=bool)
